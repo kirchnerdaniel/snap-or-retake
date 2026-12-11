@@ -21,7 +21,7 @@ model:
 
 train:
   epochs: 12
-  batch_size: 16
+  batch_size: 8
   lr: 3.0e-4                     # the head's learning rate (the reference: 2.0e-3)
   backbone_lr: 1.0               # the backbone learns at lr x backbone_lr
   weight_decay: 0.01             # the reference: 0.05
