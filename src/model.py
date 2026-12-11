@@ -81,23 +81,44 @@ def split_backbone(arch: str, pretrained: bool) -> tuple[nn.Module, nn.Module, i
 class PretrainedCNN(nn.Module):
     """An ImageNet network with its classifier replaced by lab 4's head: one logit."""
 
-    def __init__(self, arch: str = "resnet18", pretrained: bool = True, freeze: str = "none",
-                 dropout: float = 0.0, prior: float = 0.5):
+    def __init__(self, arch: str = "resnet18",
+             pretrained: bool = True,
+             freeze: str = "none",
+             dropout: float = 0.0,
+             prior: float = 0.5,
+             multiscale: bool = False,
+             hidden_dim: int = 128):
         super().__init__()
         self.trunk, self.tail, width = split_backbone(arch, pretrained)
         self.drop = nn.Dropout(dropout)
-        self.head = nn.Linear(2 * width, 1)                      # TODO 3: [mean | max] of `width` channels in, 1 out
+        self.multiscale = multiscale
+
+        if self.multiscale:
+            if arch != "convnext_tiny":
+                raise ValueError("Multiscale is supported for convnext_tiny only")
+
+            self.head = nn.Sequential(
+                nn.Linear(2880, hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, 1)
+            )
+        else:
+            self.head = nn.Linear(2 * width, 1)                      # TODO 3: [mean | max] of `width` channels in, 1 out
         # TODO 4: two buffers, rgb_mean and rgb_std, from IMAGENET_MEAN and IMAGENET_STD, shape (1, 3, 1, 1)
         self.register_buffer("rgb_mean", torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1))
         self.register_buffer("rgb_std", torch.tensor(IMAGENET_STD).view(1, 3, 1, 1))
         # the head starts as SmallCNN's does: the untrained network predicts the training mean
         p = min(max(float(prior), 1e-3), 1 - 1e-3)
-        nn.init.normal_(self.head.weight, std=1e-3)
-        nn.init.constant_(self.head.bias, math.log(p / (1 - p)))
+        output_layer = self.head[-1] if self.multiscale else self.head
+
+        nn.init.normal_(output_layer.weight, std=1e-3)
+        nn.init.constant_(output_layer.bias, math.log(p / (1 - p)))
         # TASK 2a: the parts that do not learn
         self.frozen = {"none": [], "trunk": [self.trunk], "backbone": [self.trunk, self.tail]}[freeze]
         for part in self.frozen:
             part.requires_grad_(False)                                           # TODO 8: no gradient for this part                               
+    
     def train(self, mode: bool = True) -> "PretrainedCNN":
         super().train(mode)
         for part in self.frozen:
@@ -105,10 +126,30 @@ class PretrainedCNN(nn.Module):
         return self
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (N, 1, H, W) grey photographs in [0, 1], as Photos returns them
-        x = (x.expand(-1, 3, -1, -1) - self.rgb_mean) / self.rgb_std    # TODO 5: three channels, standardised like ImageNet
+        x = (x.expand(-1, 3, -1, -1) - self.rgb_mean) / self.rgb_std
+
+        if self.multiscale:
+            features = []
+
+            for i, layer in enumerate(self.trunk):
+                x = layer(x)
+
+                if i in (1, 3, 5):
+                    features.append(x.mean(dim=(2, 3)))
+                    features.append(x.amax(dim=(2, 3)))
+
+            x = self.tail(x)
+
+            features.append(x.mean(dim=(2, 3)))
+            features.append(x.amax(dim=(2, 3)))
+
+            f = torch.cat(features, dim=1)
+
+            return self.head(f).squeeze(1)
+
         f = self.tail(self.trunk(x))
-        f = torch.cat([f.mean(dim=(2, 3)), f.amax(dim=(2, 3))], dim=1) # TODO 6: mean and max over the positions, side by side
+        f = torch.cat([f.mean(dim=(2, 3)), f.amax(dim=(2, 3))], dim=1)
+
         return self.head(self.drop(f)).squeeze(1)
 
 def build_model(cfg: dict, prior: float = 0.5, pretrained: bool = True) -> nn.Module:
@@ -118,9 +159,15 @@ def build_model(cfg: dict, prior: float = 0.5, pretrained: bool = True) -> nn.Mo
     name = m.get("name", "smallcnn")
     if name == "smallcnn":
         return SmallCNN(m["widths"], m["stem_stride"], m["stem_kernel"], m["dropout"], prior)
-    return PretrainedCNN(name, pretrained=pretrained and m.get("pretrained", True),
-                         freeze=m.get("freeze", "none"), dropout=m.get("dropout", 0.0), prior=prior)
-
+    return PretrainedCNN(
+        name,
+        pretrained=pretrained and m.get("pretrained", True),
+        freeze=m.get("freeze", "none"),
+        dropout=m.get("dropout", 0.0),
+        prior=prior,
+        multiscale=m.get("multiscale", False),
+        hidden_dim=m.get("hidden_dim", 128)
+    )
 
 def load_checkpoint(path: str | Path) -> tuple[nn.Module, dict]:
     ck = torch.load(path, map_location="cpu", weights_only=False)
