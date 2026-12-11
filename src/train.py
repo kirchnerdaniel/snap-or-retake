@@ -40,7 +40,8 @@ import torch
 from torch.utils.data import DataLoader
 
 from src import tracking
-from src.config import autocast, device, load_config, seed_everything
+from src.amp import autocast, backward_and_step, grad_scaler
+from src.config import device, load_config, seed_everything
 from src.data import TARGET, Photos, assign_folds, cache_path, train_table, worker_init
 from src.evaluate import predict, rmse
 from src.loss import loss_fn
@@ -134,6 +135,7 @@ def main() -> None:
     opt = torch.optim.AdamW(param_groups(model, t["weight_decay"], t["lr"], t.get("backbone_lr", 1.0)), lr=t["lr"])
     total = t["epochs"] * len(train_dl)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: lr_at(s, total, t["warmup"]))
+    scaler = grad_scaler(dev, t["amp"])
 
     log = []
     for epoch in range(1, t["epochs"] + 1):
@@ -148,12 +150,9 @@ def main() -> None:
             # MSE on the sigmoid of the logit (src/loss.py): the prediction
             # stays in [0, 1] like the label, the loss is the square of the metric.
             loss = loss_fn(logit, y)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            # Clipping the gradient norm at 1 stops a single bad batch from
-            # making a huge step; in a normal step it does nothing.
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            # the backward pass, the gradient norm clipped at 1 and the step; with float16
+            # through the GradScaler (lab 7, TASK 1: src/amp.py)
+            backward_and_step(loss, model, opt, scaler, clip=1.0)
             sched.step()
             losses.append(loss.item())
         # train_rmse is measured on augmented photographs while the weights were

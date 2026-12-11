@@ -27,7 +27,7 @@ def device() -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-def autocast(dev: torch.device, enabled: bool = True):
-    """bfloat16 on a GPU that has it (Ampere and later); full precision everywhere else."""
-    on = enabled and dev.type == "cuda" and torch.cuda.is_bf16_supported()
-    return torch.autocast(dev.type, dtype=torch.bfloat16, enabled=on)
+def autocast(dev: torch.device, enabled=True):
+    """Mixed precision as src/amp.py chooses it (lab 7): bfloat16 from Ampere on, float16 on a T4."""
+    from src.amp import autocast as amp_autocast      # here, not at the top: src/amp.py imports nothing of ours
+    return amp_autocast(dev, enabled)
