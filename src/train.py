@@ -145,6 +145,52 @@ def main() -> None:
     # checkpoint and predict.py applies exactly the same standardisation.
     dev = device()
     model = build_model(cfg, prior=float(tr[TARGET].mean()))
+
+    if cfg["model"].get("base_checkpoint_dir"):
+
+        checkpoint_path = Path(
+            cfg["model"]["base_checkpoint_dir"]
+        ) / f"convnext_tiny_768_fold{a.fold}_seed{cfg['seed']}.pt"
+
+        checkpoint = torch.load(
+            checkpoint_path,
+            map_location="cpu",
+            weights_only=False
+        )
+
+        result = model.load_state_dict(
+            checkpoint["state_dict"],
+            strict=False
+        )
+
+        assert not result.unexpected_keys
+
+        assert all(
+            key.startswith(("stage_norms.", "residual_head."))
+            for key in result.missing_keys
+        )
+
+        print(f"Loaded base checkpoint: {checkpoint_path}")
+
+        model.trunk.requires_grad_(False)
+        model.tail.requires_grad_(False)
+        model.head.requires_grad_(False)
+
+        model.frozen = [
+            model.trunk,
+            model.tail,
+            model.head,
+            model.drop
+        ]
+
+        trainable = sum(
+            p.numel()
+            for p in model.parameters()
+            if p.requires_grad
+        )
+
+        print(f"Trainable parameters: {trainable:,}")
+
     if hasattr(model, "in_mean"):                   # a pretrained network brings its own statistics
         mean, std = pixel_stats(Photos([cache_path(cfg, "train", i) for i in tr["image_id"]],
                                        size=d["image_size"]))

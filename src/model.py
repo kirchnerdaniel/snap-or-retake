@@ -87,13 +87,38 @@ class PretrainedCNN(nn.Module):
              dropout: float = 0.0,
              prior: float = 0.5,
              multiscale: bool = False,
-             hidden_dim: int = 128):
+             hidden_dim: int = 128,
+             residual_multiscale: bool = False):
         super().__init__()
         self.trunk, self.tail, width = split_backbone(arch, pretrained)
         self.drop = nn.Dropout(dropout)
         self.multiscale = multiscale
+        self.residual_multiscale = residual_multiscale
 
-        if self.multiscale:
+        if self.residual_multiscale:
+            if arch != "convnext_tiny":
+                raise ValueError("Residual multiscale requires convnext_tiny")
+
+            self.head = nn.Linear(2 * width, 1)
+
+            self.stage_norms = nn.ModuleList([
+                nn.LayerNorm(192),
+                nn.LayerNorm(384),
+                nn.LayerNorm(768),
+                nn.LayerNorm(1536)
+            ])
+
+            self.residual_head = nn.Sequential(
+                nn.Linear(2880, hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, 1)
+            )
+
+            nn.init.zeros_(self.residual_head[-1].weight)
+            nn.init.zeros_(self.residual_head[-1].bias)
+
+        elif self.multiscale:
             if arch != "convnext_tiny":
                 raise ValueError("Multiscale is supported for convnext_tiny only")
 
@@ -103,6 +128,7 @@ class PretrainedCNN(nn.Module):
                 nn.Dropout(dropout),
                 nn.Linear(hidden_dim, 1)
             )
+
         else:
             self.head = nn.Linear(2 * width, 1)                      # TODO 3: [mean | max] of `width` channels in, 1 out
         # TODO 4: two buffers, rgb_mean and rgb_std, from IMAGENET_MEAN and IMAGENET_STD, shape (1, 3, 1, 1)
@@ -110,7 +136,11 @@ class PretrainedCNN(nn.Module):
         self.register_buffer("rgb_std", torch.tensor(IMAGENET_STD).view(1, 3, 1, 1))
         # the head starts as SmallCNN's does: the untrained network predicts the training mean
         p = min(max(float(prior), 1e-3), 1 - 1e-3)
-        output_layer = self.head[-1] if self.multiscale else self.head
+        output_layer = (
+            self.head[-1]
+            if self.multiscale and not self.residual_multiscale
+            else self.head
+        )
 
         nn.init.normal_(output_layer.weight, std=1e-3)
         nn.init.constant_(output_layer.bias, math.log(p / (1 - p)))
@@ -127,6 +157,42 @@ class PretrainedCNN(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = (x.expand(-1, 3, -1, -1) - self.rgb_mean) / self.rgb_std
+
+        if self.residual_multiscale:
+            features = []
+
+            for i, layer in enumerate(self.trunk):
+                x = layer(x)
+
+                if i in (1, 3, 5):
+                    pooled = torch.cat([
+                        x.mean(dim=(2, 3)),
+                        x.amax(dim=(2, 3))
+                    ], dim=1)
+
+                    features.append(pooled)
+
+            x = self.tail(x)
+
+            last = torch.cat([
+                x.mean(dim=(2, 3)),
+                x.amax(dim=(2, 3))
+            ], dim=1)
+
+            features.append(last)
+
+            base_logit = self.head(self.drop(last))
+
+            normalized = [
+                norm(feature)
+                for norm, feature in zip(self.stage_norms, features)
+            ]
+
+            fused = torch.cat(normalized, dim=1)
+
+            correction = self.residual_head(fused)
+
+            return (base_logit + correction).squeeze(1)
 
         if self.multiscale:
             features = []
@@ -166,7 +232,8 @@ def build_model(cfg: dict, prior: float = 0.5, pretrained: bool = True) -> nn.Mo
         dropout=m.get("dropout", 0.0),
         prior=prior,
         multiscale=m.get("multiscale", False),
-        hidden_dim=m.get("hidden_dim", 128)
+        hidden_dim=m.get("hidden_dim", 128),
+        residual_multiscale=m.get("residual_multiscale", False)
     )
 
 def load_checkpoint(path: str | Path) -> tuple[nn.Module, dict]:
