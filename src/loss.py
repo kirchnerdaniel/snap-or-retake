@@ -20,6 +20,15 @@ def to_prediction(out: torch.Tensor) -> torch.Tensor:
     return torch.sigmoid(out.float())
 
 
-def loss_fn(out: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    """MSE of the prediction against the label: the loss is the square of the metric (RMSE)."""
-    return nn.functional.mse_loss(to_prediction(out), y)
+def loss_fn(out: torch.Tensor, y: torch.Tensor,
+            weights: torch.Tensor | None = None) -> torch.Tensor:
+    """MSE with optional sample weights."""
+
+    pred = to_prediction(out)
+
+    if weights is None:
+        return nn.functional.mse_loss(pred, y)
+
+    errors = nn.functional.mse_loss(pred, y, reduction="none")
+
+    return (errors * weights).sum() / weights.sum()

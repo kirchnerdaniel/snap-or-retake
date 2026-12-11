@@ -92,10 +92,11 @@ class Photos(Dataset):
     """
 
     def __init__(self, paths, targets=None, size: int = 768, augment: bool = False,
-                 max_shift: int = 16):
+             max_shift: int = 16, weights=None):
         self.paths = list(paths)
         self.targets = None if targets is None else np.asarray(targets, np.float32)
         self.size, self.augment, self.max_shift = size, augment, max_shift
+        self.weights = None if weights is None else np.asarray(weights, np.float32)
 
     def __len__(self) -> int:
         return len(self.paths)
@@ -110,8 +111,14 @@ class Photos(Dataset):
                 pad = np.pad(x, s, constant_values=GREY)
                 dy, dx = np.random.randint(0, 2 * s + 1, size=2)
                 x = pad[dy:dy + self.size, dx:dx + self.size]
+
         x = torch.from_numpy(np.ascontiguousarray(x)[None]).float().div_(255)
         y = torch.tensor(self.targets[i]) if self.targets is not None else torch.tensor(float("nan"))
+
+        if self.weights is not None:
+            w = torch.tensor(self.weights[i])
+            return x, y, w
+        
         return x, y
 
 

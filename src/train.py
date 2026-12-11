@@ -76,6 +76,7 @@ def main() -> None:
     if a.seed is not None:
         cfg["seed"] = a.seed
     d, t = cfg["data"], cfg["train"]
+    family_weights = t.get("family_weights", None)
     # The run's name ends up in every file it writes; keep it unique if you
     # change something that is not in it (or pass another --out).
     name = f"{cfg['model'].get('name', 'smallcnn')}_{d['image_size']}_fold{a.fold}_seed{cfg['seed']}"
@@ -106,12 +107,33 @@ def main() -> None:
     # photographs. The generator seeds the shuffling, worker_init the
     # augmentation in each worker process.
     def loader(rows, augment):
-        ds = Photos([cache_path(cfg, "train", i) for i in rows["image_id"]], rows[TARGET],
-                    size=d["image_size"], augment=augment, max_shift=t["max_shift"])
+        weights = None
+    
+        if augment and family_weights is not None:
+            weights = rows["family"].map(family_weights).fillna(1.0)
+    
+        ds = Photos(
+            [cache_path(cfg, "train", i) for i in rows["image_id"]],
+            rows[TARGET],
+            size=d["image_size"],
+            augment=augment,
+            max_shift=t["max_shift"],
+            weights=weights
+        )
+    
         g = torch.Generator().manual_seed(cfg["seed"])
-        return DataLoader(ds, batch_size=t["batch_size"], shuffle=augment, drop_last=augment,
-                          num_workers=t["num_workers"], pin_memory=True, generator=g,
-                          worker_init_fn=worker_init, persistent_workers=t["num_workers"] > 0)
+    
+        return DataLoader(
+            ds,
+            batch_size=t["batch_size"],
+            shuffle=augment,
+            drop_last=augment,
+            num_workers=t["num_workers"],
+            pin_memory=True,
+            generator=g,
+            worker_init_fn=worker_init,
+            persistent_workers=t["num_workers"] > 0
+        )
 
     train_dl = loader(tr, augment=True)
     val_dl = loader(va, augment=False) if len(va) else None
@@ -141,7 +163,14 @@ def main() -> None:
     for epoch in range(1, t["epochs"] + 1):
         model.train()                               # BatchNorm uses batch statistics
         start, losses = time.time(), []
-        for x, y in train_dl:
+        for batch in train_dl:
+            if family_weights is not None:
+                x, y, w = batch
+                w = w.to(dev, non_blocking=True)
+            else:
+                x, y = batch
+                w = None
+        
             x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
             # The forward pass in bfloat16 where the GPU supports it (faster,
             # half the memory); the loss in full precision.
@@ -149,12 +178,13 @@ def main() -> None:
                 logit = model(x)
             # MSE on the sigmoid of the logit (src/loss.py): the prediction
             # stays in [0, 1] like the label, the loss is the square of the metric.
-            loss = loss_fn(logit, y)
+            loss = loss_fn(logit, y, weights=w)
             # the backward pass, the gradient norm clipped at 1 and the step; with float16
             # through the GradScaler (lab 7, TASK 1: src/amp.py)
             backward_and_step(loss, model, opt, scaler, clip=1.0)
             sched.step()
-            losses.append(loss.item())
+            with torch.no_grad():
+                losses.append(loss_fn(logit, y).item())
         # train_rmse is measured on augmented photographs while the weights were
         # still changing, so it is only a rough guide; val_rmse (fold runs) is
         # computed after the epoch on every photograph of the held-out fold.
